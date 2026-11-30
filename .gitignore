@@ -10,5 +10,6 @@ __pycache__/
 /artifacts/
 *.py[cod]
 /secrets/
+.coverage
 *.pem
 *.key

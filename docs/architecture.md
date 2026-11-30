@@ -2,6 +2,15 @@
 
 This project is structured around a simple data-processing pipeline for personal finance analysis.
 
+## Source layout
+
+- `src/personal_expense_analytics_engine/` contains the backend package: models,
+  storage, banking integration, categorisation, analytics, and synchronization.
+- `frontend/` contains the Streamlit entry point and multipage UI. It calls the
+  backend package through its public functions and does not contain database or
+  banking implementation logic.
+- `tests/` contains automated tests for the backend and selected Streamlit flows.
+
 ## Components
 
 1. Banking API integration
@@ -33,4 +42,4 @@ For example, `amount_minor=4250` represents 42.50 PLN.
 
 ## Planned flow
 
-`Banking data -> normalization -> categorization -> SQLite -> analytics -> dashboard`
+`Banking data -> normalization -> categorization -> SQLite -> analytics -> frontend/dashboard`

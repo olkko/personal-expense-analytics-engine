@@ -16,7 +16,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pyright>=1.1.400", "pytest>=8.0", "types-PyJWT>=1.7"]
+dev = [
+    "pyright>=1.1.400",
+    "pytest>=8.0",
+    "pytest-cov>=6.0",
+    "types-PyJWT>=1.7",
+]
 web = ["pandas>=2.2", "plotly>=5.24", "streamlit>=1.50"]
 
 [tool.pytest.ini_options]
@@ -45,6 +50,16 @@ skip-magic-trailing-comma = false
 include = ["src", "tests"]
 pythonVersion = "3.11"
 typeCheckingMode = "standard"
+
+[tool.coverage.run]
+omit = [
+    # Streamlit UI entry points; UI checked manually.
+    "*/frontend/dashboard.py",
+    "*/frontend/pages/*.py",
+]
+
+[tool.coverage.report]
+fail_under = 80
 
 [tool.setuptools]
 package-dir = {"" = "src"}

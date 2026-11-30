@@ -62,9 +62,8 @@ def test_dashboard_saves_category_and_refreshes_transaction_table(
     monkeypatch.setenv("EXPENSES_DB", str(database))
     dashboard = (
         Path(__file__).resolve().parents[1]
-        / "src"
-        / "personal_expense_analytics_engine"
-        / "_dashboard.py"
+        / "frontend"
+        / "dashboard.py"
     )
     app = AppTest.from_file(dashboard).run()
     assert not app.exception

@@ -4,7 +4,7 @@ import os
 
 import streamlit as st
 
-from personal_expense_analytics_engine._dashboard import (
+from frontend.dashboard import (
     DEFAULT_DATABASE,
     _authorization_tab,
 )

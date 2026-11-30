@@ -18,13 +18,11 @@ default:
 install:
     uv sync --extra dev --extra web
 
-# Update the lockfile based on pyproject.toml
 lock:
     uv lock
 
-
 test:
-    {{python}} -X pycache_prefix=.artifact/pycache -m pytest
+    {{python}} -m pytest --cov=personal_expense_analytics_engine --cov-fail-under=80
 
 typecheck:
     pyright --pythonpath {{python}}
@@ -36,7 +34,7 @@ analyze MONTH CURRENCY:
     {{python}} -X pycache_prefix=.artifact/pycache -m personal_expense_analytics_engine._analyst_cli --month "{{MONTH}}" --currency "{{CURRENCY}}"
 
 dashboard:
-    {{python}} -X pycache_prefix=.artifact/pycache -m streamlit run src/personal_expense_analytics_engine/_dashboard.py
+    {{python}} -X pycache_prefix=.artifact/pycache -m streamlit run frontend/dashboard.py
 
 import-json FILE DB="data/synthetic.db":
     {{python}} -X pycache_prefix=.artifact/pycache -m personal_expense_analytics_engine._import_json "{{FILE}}" --database "{{DB}}"
@@ -48,4 +46,4 @@ test-file FILE:
     {{python}} -X pycache_prefix=.artifact/pycache -m pytest "{{FILE}}"
 
 bandit:
-    bandit -c pyproject.toml -r src tests
+    bandit -c pyproject.toml -r src

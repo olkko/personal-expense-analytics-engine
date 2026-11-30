@@ -2,7 +2,7 @@
 
 Run from the project root:
 
-    streamlit run src/personal_expense_analytics_engine/_dashboard.py
+    streamlit run frontend/dashboard.py
 
 Everything is calculated locally from the SQLite database. The optional AI insight
 sends only computed summary facts to the local Ollama service.

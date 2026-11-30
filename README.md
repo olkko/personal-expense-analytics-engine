@@ -16,15 +16,6 @@ The main technologies we plan to use are Python, Streamlit, pandas, SQLite, Plot
 - **Session 6 – Web application and AI features:** Develop the browser interface, implement interactive visualizations, and integrate AI-generated spending insights and personalized savings recommendations based on calculated financial statistics.
 - **Session 7 – Testing and finalization:** Add automated tests, improve error handling and logging, validate the AI-generated insights, finalize the documentation, and demonstrate the completed application.
 
-## Current milestone: Session 1 completion
-
-The initial project skeleton is now in place.
-
-- Project structure and Python packaging are configured.
-- Core architecture is documented in [docs/architecture.md](docs/architecture.md).
-- Transaction and category data models are implemented in [src/personal_expense_analytics_engine/_models.py](src/personal_expense_analytics_engine/_models.py).
-- A first automated test suite validates the transaction behavior.
-
 ## Development setup
 
 With [Just](https://just.systems/) installed, list the available project commands
@@ -182,7 +173,7 @@ A local Streamlit dashboard visualizes the transactions stored in
 
 ```shell
 pip install -e ".[web]"
-streamlit run src/personal_expense_analytics_engine/_dashboard.py
+streamlit run frontend/dashboard.py
 ```
 
 or simply `just dashboard`. It opens at <http://localhost:8501> and contains:
@@ -203,8 +194,7 @@ or simply `just dashboard`. It opens at <http://localhost:8501> and contains:
 The sidebar selects the database file (default `data/expenses.db`, or the
 `EXPENSES_DB` environment variable), account and currency; currencies are never
 added together. All figures are computed locally and the page re-reads the
-database when the file changes (or on **Reload data**). Run the categorization
-command first so the category views are meaningful.
+database when the file changes (or on **Reload data**).
 
 Example usage:
 
