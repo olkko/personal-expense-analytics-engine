@@ -68,8 +68,8 @@ def test_dashboard_saves_category_and_refreshes_transaction_table(
     )
     app = AppTest.from_file(dashboard).run()
     assert not app.exception
-    captions = [item.value for item in app.caption]
-    assert captions.count("1 transaction") == 2
+    metric_labels = [item.label for item in app.metric]
+    assert sum("1 transaction" in label for label in metric_labels) == 2
 
     editor = app.data_editor[0]
     assert editor.key is not None
