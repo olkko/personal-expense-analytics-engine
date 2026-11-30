@@ -25,7 +25,7 @@ testpaths = ["tests"]
 cache_dir = ".artifact/pytest"
 
 [tool.bandit]
-exclude_dirs = ["tests", ".venv"]
+exclude_dirs = ["tests"]
 
 [tool.ruff]
 line-length = 88
