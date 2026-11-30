@@ -354,6 +354,33 @@ def _account_display_label(account: dict[str, Any], index: int) -> str:
     return f"{index}: {readable_name} · {currency}{suffix}"
 
 
+def _account_metadata(account: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """Extract a display name, currency, and masked IBAN suffix."""
+    info = account.get("info")
+    info = info if isinstance(info, dict) else {}
+    name = info.get("name") or account.get("name") or info.get("details")
+    currency = info.get("currency") or account.get("currency")
+    identifiers = info.get("all_account_ids") or account.get("all_account_ids")
+    iban: str | None = None
+    if isinstance(identifiers, list):
+        for item in identifiers:
+            if isinstance(item, dict) and item.get("scheme_name") == "IBAN":
+                value = item.get("identification")
+                if isinstance(value, str) and value:
+                    iban = value
+                break
+    account_number = info.get("account_id") or account.get("account_id")
+    if iban is None and isinstance(account_number, dict):
+        value = account_number.get("iban")
+        if isinstance(value, str) and value:
+            iban = value
+    return (
+        str(name).strip() if isinstance(name, str) and name.strip() else None,
+        str(currency).strip() if isinstance(currency, str) and currency.strip() else None,
+        iban[-4:] if iban else None,
+    )
+
+
 def _select_account(accounts: list[Any]) -> dict[str, Any]:
     """Select an account resource without printing account identifiers.
 
