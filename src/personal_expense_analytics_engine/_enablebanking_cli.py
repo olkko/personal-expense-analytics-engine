@@ -194,7 +194,11 @@ def _wait_for_authorization_code(
                 message (str): Safe message to show in the browser.
             """
             body = (
-                "<!doctype html><html><body><p>" + message + "</p></body></html>"
+                "<!doctype html><html><head><meta charset='utf-8'></head><body><p>"
+                + message
+                + "</p><script>window.opener = window; window.open('', '_self'); "
+                "window.close();</script>"
+                "</body></html>"
             ).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -306,6 +310,89 @@ def _select_account_uid(accounts: list[Any]) -> str:
     Raises:
         EnableBankingError: If an account is missing its UID.
     """
+    return _select_account(accounts)["uid"]
+
+
+def _storage_account_id(account: dict[str, Any]) -> str:
+    """Return an account identifier that stays the same across consents.
+
+    Enable Banking issues a new ``uid`` for every authorized session, so storing
+    rows under it would duplicate the same transactions after each re-authorization.
+    ``identification_hash`` identifies the underlying bank account across
+    sessions; the session ``uid`` is only a fallback when it is absent.
+
+    Args:
+        account (dict[str, Any]): Selected account resource.
+
+    Returns:
+        str: Identifier used for the account in the local database.
+    """
+    info = account.get("info")
+    info = info if isinstance(info, dict) else {}
+    stable = account.get("identification_hash") or info.get("identification_hash")
+    if isinstance(stable, str) and stable.strip():
+        return stable.strip()
+    return account["uid"]
+
+
+def _account_display_label(account: dict[str, Any], index: int) -> str:
+    """Return a readable, privacy-conscious label for an account selector."""
+    info = account.get("info")
+    info = info if isinstance(info, dict) else {}
+    name = info.get("name") or account.get("name") or info.get("details")
+    currency = info.get("currency") or account.get("currency") or "unknown currency"
+    identifiers = info.get("all_account_ids")
+    suffix = ""
+    if isinstance(identifiers, list):
+        for item in identifiers:
+            if isinstance(item, dict) and item.get("scheme_name") == "IBAN":
+                value = item.get("identification")
+                if isinstance(value, str) and value:
+                    suffix = f" · IBAN ••••{value[-4:]}"
+                break
+    readable_name = str(name).strip() if name else f"Account {index}"
+    return f"{index}: {readable_name} · {currency}{suffix}"
+
+
+def _account_metadata(account: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """Extract a display name, currency, and masked IBAN suffix."""
+    info = account.get("info")
+    info = info if isinstance(info, dict) else {}
+    name = info.get("name") or account.get("name") or info.get("details")
+    currency = info.get("currency") or account.get("currency")
+    identifiers = info.get("all_account_ids") or account.get("all_account_ids")
+    iban: str | None = None
+    if isinstance(identifiers, list):
+        for item in identifiers:
+            if isinstance(item, dict) and item.get("scheme_name") == "IBAN":
+                value = item.get("identification")
+                if isinstance(value, str) and value:
+                    iban = value
+                break
+    account_number = info.get("account_id") or account.get("account_id")
+    if iban is None and isinstance(account_number, dict):
+        value = account_number.get("iban")
+        if isinstance(value, str) and value:
+            iban = value
+    return (
+        str(name).strip() if isinstance(name, str) and name.strip() else None,
+        str(currency).strip() if isinstance(currency, str) and currency.strip() else None,
+        iban[-4:] if iban else None,
+    )
+
+
+def _select_account(accounts: list[Any]) -> dict[str, Any]:
+    """Select an account resource without printing account identifiers.
+
+    Args:
+        accounts (list[Any]): Account resources returned by Enable Banking.
+
+    Returns:
+        dict[str, Any]: The selected account resource; its ``uid`` is validated.
+
+    Raises:
+        EnableBankingError: If an account is missing its UID.
+    """
     if not accounts:
         raise EnableBankingError("The authorized session contains no accounts.")
 
@@ -320,7 +407,7 @@ def _select_account_uid(accounts: list[Any]) -> str:
 
     if len(account_uids) == 1:
         print("Using the only linked account.")
-        return account_uids[0]
+        return accounts[0]
 
     for index, account in enumerate(accounts, start=1):
         currency = account.get("currency")
@@ -335,7 +422,7 @@ def _select_account_uid(accounts: list[Any]) -> str:
             print("Enter a number from the account list.")
             continue
         if 0 <= selected_index < len(account_uids):
-            return account_uids[selected_index]
+            return accounts[selected_index]
         print("Choose a number from the account list.")
 
 
@@ -385,16 +472,18 @@ def main(argv: list[str] | None = None) -> None:
         args.country,
         timeout_seconds=args.timeout,
     )
-    account_uid = _select_account_uid(session["accounts"])
+    account = _select_account(session["accounts"])
+    account_id = _storage_account_id(account)
     with closing(connect(args.database)) as conn:
         fetched_count = sync_account_range(
             conn,
             client,
-            account_uid,
+            account_id,
             args.date_from,
             args.date_to,
+            provider_account_id=account["uid"],
         )
-        stored_count = len(load_transactions(conn, account_uid))
+        stored_count = len(load_transactions(conn, account_id))
     print(
         f"Fetched {fetched_count} transaction(s); "
         f"database has {stored_count} for this account."

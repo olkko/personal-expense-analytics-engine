@@ -9,9 +9,12 @@ sends only computed summary facts to the local Ollama service.
 """
 
 import os
+import queue
+import threading
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,9 +25,13 @@ import streamlit as st
 from personal_expense_analytics_engine._analyst import (
     _previous_month,
     monthly_spending_insight,
+    question_insight,
 )
+from personal_expense_analytics_engine._categorization import CATEGORY_NAMES
 from personal_expense_analytics_engine._dashboard_data import (
     OTHER_CATEGORY,
+    DashboardData,
+    account_labels,
     accounts,
     category_changes,
     category_frame,
@@ -33,17 +40,32 @@ from personal_expense_analytics_engine._dashboard_data import (
     fold_categories,
     monthly_frame,
     recurring_frame,
+    save_category_edits,
     transactions_frame,
     unusual_frame,
+)
+from personal_expense_analytics_engine._enablebanking import EnableBankingClient
+from personal_expense_analytics_engine._enablebanking_cli import (
+    _account_display_label,
+    _account_metadata,
+    _storage_account_id,
+    authorize_bank,
 )
 from personal_expense_analytics_engine._ollama import (
     DEFAULT_MODEL,
     OllamaAnalystError,
 )
-from personal_expense_analytics_engine._storage import connect
+from personal_expense_analytics_engine._processing import categorize_stored
+from personal_expense_analytics_engine._storage import (
+    connect,
+    load_transactions,
+    upsert_account_metadata,
+)
+from personal_expense_analytics_engine._sync import sync_account_range
 
 DEFAULT_DATABASE = os.environ.get("EXPENSES_DB", "data/expenses.db")
 ALL_ACCOUNTS = "All accounts"
+COUNTRIES = ("PL", "UA", "DE", "CZ", "SK", "RO", "LT", "LV", "EE")
 
 
 @dataclass(frozen=True)
@@ -93,17 +115,6 @@ DARK = Palette(
 
 
 # ---------------------------------------------------------------- data loading
-
-
-@dataclass(frozen=True)
-class DashboardData:
-    """Everything the page shows for one database, account and currency."""
-
-    monthly: pd.DataFrame
-    categories: pd.DataFrame
-    transactions: pd.DataFrame
-    recurring: pd.DataFrame
-    unusual: pd.DataFrame
 
 
 @st.cache_data(show_spinner=False)
@@ -281,6 +292,19 @@ def _kpis(data: DashboardData, month: str, previous: str | None, currency: str) 
     row = by_month[month]
     prev = by_month.get(previous) if previous is not None else None
     recurring_total = _column_total(data.recurring, "per_month")
+    in_month = data.transactions["date"].astype(str).str.startswith(month)
+    month_transactions = _rows(data.transactions, in_month)
+    spent_count = sum(
+        bool(value)
+        for value in month_transactions["counts_as_spending"].to_numpy()
+    )
+    income_count = sum(
+        bool(direction == "credit" and category == "Income")
+        for direction, category in zip(
+            month_transactions["direction"].to_numpy(),
+            month_transactions["category"].to_numpy(),
+        )
+    )
 
     def delta(column: str) -> str | None:
         if prev is None:
@@ -288,23 +312,29 @@ def _kpis(data: DashboardData, month: str, previous: str | None, currency: str) 
         return f"{row[column] - prev[column]:+,.2f} vs {previous}"
 
     cols = st.columns(4)
-    cols[0].metric(
-        f"Spent ({currency})",
-        f"{row['spent']:,.2f}",
-        delta("spent"),
-        delta_color="inverse",
-        border=True,
-    )
-    cols[1].metric(
-        f"Income ({currency})", f"{row['income']:,.2f}", delta("income"), border=True
-    )
-    cols[2].metric(
-        f"Net flow ({currency})", f"{row['net']:,.2f}", delta("net"), border=True
-    )
-    cols[3].metric(
+
+    with cols[0].container(border=True, height=150):
+        st.metric(
+            f"Spent ({currency}) | {spent_count} transaction{'s' if spent_count != 1 else ''}",
+            f"{row['spent']:,.2f}",
+            delta("spent"),
+            delta_color="inverse",
+        )
+
+    with cols[1].container(border=True, height=150):
+        st.metric(
+        f"Income ({currency}) | {income_count} transaction{'s' if income_count != 1 else ''}",
+        f"{row['income']:,.2f}", delta("income")
+        )
+
+    with cols[2].container(border=True, height=150):
+        st.metric(
+        f"Net flow ({currency})", f"{row['net']:,.2f}", delta("net")
+        )
+    with cols[3].container(border=True, height=150):
+        st.metric(
         f"Recurring ≈ per month ({currency})",
         f"{recurring_total:,.2f}",
-        border=True,
         help=(
             f"{len(data.recurring)} detected recurring payments; each typical "
             "amount scaled to one month."
@@ -312,16 +342,19 @@ def _kpis(data: DashboardData, month: str, previous: str | None, currency: str) 
     )
 
 
-def _overview_tab(data: DashboardData, currency: str, palette: Palette) -> None:
+def _overview_tab(
+    data: DashboardData, currency: str, palette: Palette, selected_month: str
+) -> None:
     st.subheader("Spending and income by month")
     st.plotly_chart(
         _monthly_chart(data.monthly, currency, palette),
         width="stretch",
         config={"displayModeBar": False},
     )
-    if bool(data.monthly["partial"].to_numpy().any()):
+    partial = dict(zip(data.monthly["month"], data.monthly["partial"]))
+    if bool(partial.get(selected_month, False)):
         st.caption(
-            "\\* Incomplete month (data starts mid-month or the month is not over), "
+            "* Incomplete month (data starts mid-month or the month is not over), "
             "shown lighter. Don't read its drop as a real change."
         )
     with st.expander("Monthly table"):
@@ -454,7 +487,12 @@ def _unusual_tab(data: DashboardData, month: str, currency: str) -> None:
     )
 
 
-def _transactions_tab(data: DashboardData, currency: str) -> None:
+def _transactions_tab(
+    data: DashboardData,
+    currency: str,
+    database: str,
+    account_id: str | None,
+) -> None:
     st.subheader("Transactions")
     frame = data.transactions
     filters = st.columns([2, 2, 1])
@@ -471,34 +509,89 @@ def _transactions_tab(data: DashboardData, currency: str) -> None:
     if direction != "All":
         frame = _rows(frame, frame["direction"] == direction)
     st.caption(f"{len(frame)} of {len(data.transactions)} transactions")
-    st.dataframe(
-        frame,
-        hide_index=True,
-        width="stretch",
-        height=480,
-        column_config={
-            "date": st.column_config.DateColumn("Date"),
-            "description": "Description",
-            "merchant": "Merchant",
-            "category": "Category",
-            "direction": "Direction",
-            **_money_columns(currency, "amount"),
-            "counts_as_spending": st.column_config.CheckboxColumn(
-                "Counts as spending",
-                help="Debits except Transfer and Income categories.",
-            ),
-        },
+    categories = sorted(
+        (set(CATEGORY_NAMES) | set(frame["category"])) - {"Uncategorized"}
     )
+    category_options = ["Uncategorized", *categories]
+    original = frame.copy()
+    scope = f"{database}\0{account_id}\0{currency}\0"
+    scope += "\0".join(frame["transaction_id"].astype(str))
+    scope_key = sha256(scope.encode("utf-8")).hexdigest()[:16]
+    version_key = f"category-editor-version-{scope_key}"
+    notice_key = f"category-editor-notice-{scope_key}"
+    version = st.session_state.get(version_key, 0)
+    editor_key = f"category-editor-{scope_key}-{version}"
+
+    notice = st.session_state.pop(notice_key, None)
+    if notice:
+        st.success(notice)
+
+    with st.form(f"category-form-{scope_key}-{version}"):
+        edited = st.data_editor(
+            frame,
+            hide_index=True,
+            width="stretch",
+            height=480,
+            column_order=[
+                "date",
+                "description",
+                "merchant",
+                "category",
+                "direction",
+                "amount",
+                "counts_as_spending",
+            ],
+            disabled=[
+                "transaction_id",
+                "date",
+                "description",
+                "merchant",
+                "direction",
+                "amount",
+                "counts_as_spending",
+            ],
+            column_config={
+                "date": st.column_config.DateColumn("Date"),
+                "description": "Description",
+                "merchant": "Merchant",
+                "category": st.column_config.SelectboxColumn(
+                    "Category",
+                    options=category_options,
+                    required=True,
+                    help="Choose a category, or select Uncategorized to clear it.",
+                ),
+                "direction": "Direction",
+                **_money_columns(currency, "amount"),
+                "counts_as_spending": st.column_config.CheckboxColumn(
+                    "Counts as spending",
+                    help="Debits except Transfer and Income categories.",
+                ),
+            },
+            key=editor_key,
+        )
+        save = st.form_submit_button("Save category changes", type="primary")
+
+    if save:
+        with closing(connect(database)) as conn:
+            changed_count = save_category_edits(conn, original, edited)
+        if changed_count:
+            st.session_state[version_key] = version + 1
+            st.session_state[notice_key] = (
+                f"Saved categories for {changed_count} transaction(s)."
+            )
+            st.cache_data.clear()
+            st.rerun()
+        else:
+            st.info("No category changes to save.")
 
 
-def _insight_tab(
+def _legacy_insight_tab(
     database: str, month: str, currency: str, account_id: str | None
 ) -> None:
     st.subheader("AI spending insight")
     st.caption(
-        "Figures are computed locally; only that summary is sent to your local "
-        "Ollama service to be rewritten as prose. Treat the verified facts as "
-        "authoritative."
+        "Figures are computed locally; only a redacted qualitative summary is sent "
+        "to Ollama. Amounts and transaction details stay in this dashboard."
     )
     model = st.text_input("Ollama model", DEFAULT_MODEL)
     key = f"insight|{database}|{month}|{currency}|{account_id}|{model}"
@@ -516,11 +609,110 @@ def _insight_tab(
             except ValueError as exc:
                 st.warning(str(exc))
     insight = st.session_state.get(key)
-    if insight is None:
+    if insight is not None:
+        st.markdown(insight.text)
+        with st.expander("Verified facts the model was given"):
+            st.text(insight.facts_text)
+
+    st.divider()
+    st.subheader("Ask a privacy-safe question")
+    st.caption(
+        "Calculations happen locally. Factual answers never use Ollama; advice sends "
+        "only category names and qualitative facts, never amounts or transactions."
+    )
+    question = st.text_input(
+        "Your question",
+        placeholder=(
+            "Compare 2026-10 and 2026-11, biggest category, recurring payments, "
+            "or how can I save money?"
+        ),
+    )
+    question_key = (
+        f"question|{database}|{month}|{currency}|{account_id}|{model}|{question}"
+    )
+    if st.button("Ask", type="primary", disabled=not question.strip()):
+        with st.spinner("Preparing a privacy-safe answer…"), closing(connect(database)) as conn:
+            try:
+                st.session_state[question_key] = question_insight(
+                    conn,
+                    question,
+                    month,
+                    currency,
+                    account_id=account_id,
+                    model=model,
+                )
+            except OllamaAnalystError as exc:
+                st.error(
+                    f"Ollama is not available: {exc}\n\n"
+                    f"Start Ollama and run `ollama pull {model}`, then try again."
+                )
+            except ValueError as exc:
+                st.warning(str(exc))
+    answer = st.session_state.get(question_key)
+    if answer is not None:
+        st.markdown(answer.text)
+        with st.expander("Privacy-safe facts used"):
+            st.text(answer.facts_text)
+
+
+def _insight_tab(
+    database: str, month: str, currency: str, account_id: str | None
+) -> None:
+    """Render one conversational, privacy-safe question window."""
+    st.subheader("Ask about your spending")
+    st.caption(
+        "Ask questions in one window. Calculations happen locally; only a redacted "
+        "qualitative summary is sent to Ollama for advice."
+    )
+    model = st.text_input("Ollama model", DEFAULT_MODEL)
+    history_key = f"question-history|{database}|{month}|{currency}|{account_id}"
+    history = st.session_state.setdefault(history_key, [])
+    for item in history:
+        with st.chat_message("user"):
+            st.write(item["question"])
+        with st.chat_message("assistant"):
+            st.markdown(item["answer"])
+            with st.expander("Privacy-safe facts used"):
+                st.text(item["facts"])
+
+    question = st.chat_input(
+        "Ask: compare months, biggest purchase, spending total, recurring payments…"
+    )
+    if not question:
         return
-    st.markdown(insight.text)
-    with st.expander("Verified facts the model was given"):
-        st.text(insight.facts_text)
+
+    with st.chat_message("user"):
+        st.write(question)
+    with st.chat_message("assistant"):
+        with st.spinner("Preparing a privacy-safe answer…"), closing(
+            connect(database)
+        ) as conn:
+            try:
+                answer = question_insight(
+                    conn,
+                    question,
+                    month,
+                    currency,
+                    account_id=account_id,
+                    model=model,
+                )
+                st.markdown(answer.text)
+                with st.expander("Privacy-safe facts used"):
+                    st.text(answer.facts_text)
+                history.append(
+                    {
+                        "question": question,
+                        "answer": answer.text,
+                        "facts": answer.facts_text,
+                    }
+                )
+            except OllamaAnalystError as exc:
+                st.error(
+                    f"Ollama is not available: {exc}\n\n"
+                    f"Start Ollama and run `ollama pull {model}`, then try again."
+                )
+            except ValueError as exc:
+                st.warning(str(exc))
 
 
 def _rows(frame: pd.DataFrame, mask: Any) -> pd.DataFrame:
@@ -545,30 +737,175 @@ def _money_columns(currency: str, *names: str) -> dict[str, Any]:
     }
 
 
+def _run_authorization(
+    result_queue: queue.Queue[tuple[str, Any]],
+    bank: str,
+    country: str,
+    timeout_seconds: int,
+) -> None:
+    """Run the blocking browser callback flow outside Streamlit's main thread."""
+    try:
+        client = EnableBankingClient.from_environment()
+        session = authorize_bank(
+            client,
+            bank,
+            country,
+            timeout_seconds=timeout_seconds,
+        )
+    except Exception as exc:  # noqa: BLE001 - surface the flow error in the page
+        result_queue.put(("error", str(exc)))
+    else:
+        result_queue.put(("success", session))
+
+
+@st.fragment(run_every="2s")
+def _poll_authorization(flow_key: str) -> None:
+    """Poll the background authorization without requiring a manual refresh."""
+    flow = st.session_state.get(flow_key)
+    if flow is None or flow["thread"].is_alive() or "result" in flow:
+        return
+    try:
+        flow["result"] = flow["queue"].get_nowait()
+    except queue.Empty:
+        return
+    st.rerun()
+
+
+def _authorization_tab(database: str) -> None:
+    """Render browser authorization and transaction import controls."""
+    st.subheader("Authorize a bank account")
+    st.caption(
+        "Choose the bank and date range, then complete consent in the browser. "
+        "The callback is verified with a one-time state value before the session "
+        "is exchanged and used."
+    )
+    
+    bank = st.text_input("Bank / ASPSP name", value="Mock ASPSP")
+    country = st.selectbox("Country", COUNTRIES, index=0)
+    dates = st.date_input(
+        "Transactions to import",
+        value=(date.today().replace(day=1), date.today()),
+    )
+    if not isinstance(dates, (tuple, list)) or len(dates) != 2:
+        st.info("Select both a start and end date.")
+        return
+    date_from, date_to = dates
+    if date_from > date_to:
+        st.error("The start date must not be after the end date.")
+        return
+
+    flow_key = "bank-authorization-flow"
+    flow = st.session_state.get(flow_key)
+    _poll_authorization(flow_key)
+    if flow is not None and flow["thread"].is_alive():
+        st.info("Authorization is waiting for the browser callback.")
+        return
+
+    if flow is None and st.button("Authorize and open bank", type="primary"):
+        result_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        thread = threading.Thread(
+            target=_run_authorization,
+            args=(result_queue, bank.strip(), country, 300),
+            daemon=True,
+        )
+        st.session_state[flow_key] = {"queue": result_queue, "thread": thread}
+        thread.start()
+        st.info("The authorization page is opening in your browser.")
+        st.rerun()
+        return
+
+    if flow is not None and "result" not in flow:
+        try:
+            flow["result"] = flow["queue"].get_nowait()
+        except queue.Empty:
+            st.warning("Authorization did not finish successfully. Try again.")
+            if st.button("Start again"):
+                del st.session_state[flow_key]
+                st.rerun()
+            return
+
+    if flow is not None and flow.get("result"):
+        status, payload = flow["result"]
+        if status == "error":
+            st.error(payload)
+            if st.button("Retry authorization"):
+                del st.session_state[flow_key]
+                st.rerun()
+            return
+        session = payload
+        accounts = session.get("accounts", [])
+        if not accounts:
+            st.error("The authorized session contains no accounts.")
+            return
+        labels = [
+            _account_display_label(account, index)
+            for index, account in enumerate(accounts, start=1)
+        ]
+        selected = st.selectbox("Account to import", labels)
+        account = accounts[labels.index(selected)]
+        st.write("Select **Import transactions** to save this account to the database.")
+        if st.button("Import transactions", type="primary"):
+            try:
+                account_id = _storage_account_id(account)
+                with closing(connect(database)) as conn:
+                    name, currency, last4 = _account_metadata(account)
+                    upsert_account_metadata(
+                        conn,
+                        account_id,
+                        display_name=name,
+                        currency=currency,
+                        last4=last4,
+                    )
+                    fetched = sync_account_range(
+                        conn,
+                        EnableBankingClient.from_environment(),
+                        account_id,
+                        date_from,
+                        date_to,
+                        provider_account_id=account["uid"],
+                    )
+                    category_counts = categorize_stored(conn)
+                    stored = len(load_transactions(conn, account_id))
+            except Exception as exc:  # noqa: BLE001 - show import failure in UI
+                st.error(str(exc))
+            else:
+                st.cache_data.clear()
+                del st.session_state[flow_key]
+                categorized = sum(
+                    count
+                    for category, count in category_counts.items()
+                    if category != "Uncategorized"
+                )
+                st.success(
+                    f"Fetched {fetched} transaction(s); {stored} stored; "
+                    f"categorized {categorized}."
+                )
+                st.rerun()
+
+
 # ---------------------------------------------------------------- page
 
 
 def main() -> None:
     """Render the dashboard page."""
-    st.set_page_config(page_title="Expense analytics", page_icon="📊", layout="wide")
+    st.set_page_config(page_title="Expense analytics", page_icon="", layout="wide")
 
     with st.sidebar:
         st.header("Data")
         database = st.text_input("SQLite database", DEFAULT_DATABASE)
-        path = Path(database)
-        if not path.is_file():
-            st.error(f"Database not found: `{database}`")
-            st.info(
-                "Import transactions first with `just authorize …`, or point to "
-                "another file."
-            )
-            st.stop()
+    path = Path(database)
+    if not path.is_file():
+        st.info("No database exists yet. Open the Import page to authorize an account.")
+        return
+    with st.sidebar:
         mtime = path.stat().st_mtime
         account_ids, scopes = _load_scope(database, mtime)
+        with closing(connect(database)) as conn:
+            labels = account_labels(conn)
         account = st.selectbox(
             "Account",
             [ALL_ACCOUNTS, *account_ids],
-            disabled=len(account_ids) < 2,
+            format_func=lambda value: labels.get(value, value),
         )
         account_id = None if account == ALL_ACCOUNTS else account
         available = scopes.get(account, [])
@@ -587,8 +924,8 @@ def main() -> None:
     today = date.today()
     data = _load_data(database, mtime, currency, account_id, today)
     if data.monthly.empty:
-        st.info(f"No {currency} transactions stored.")
-        st.stop()
+        st.info(f"No {currency} transactions stored yet. Open the Import page to add data.")
+        return
 
     months = list(data.monthly["month"])
     partial = dict(zip(data.monthly["month"], data.monthly["partial"]))
@@ -611,7 +948,11 @@ def main() -> None:
         )
 
     previous_month = _previous_month(month)
-    previous = previous_month if previous_month in partial else None
+    previous = (
+        previous_month
+        if previous_month in set(data.monthly["month"].astype(str))
+        else None
+    )
 
     st.title("Expense analytics")
     if partial[month]:
@@ -623,10 +964,17 @@ def main() -> None:
 
     palette = _palette()
     tabs = st.tabs(
-        ["Overview", "Categories", "Recurring", "Unusual", "Transactions", "AI insight"]
+        [
+            "Overview",
+            "Categories",
+            "Recurring",
+            "Unusual",
+            "Transactions",
+            "AI insight",
+        ]
     )
     with tabs[0]:
-        _overview_tab(data, currency, palette)
+        _overview_tab(data, currency, palette, month)
     with tabs[1]:
         _categories_tab(data, month, previous, currency, palette)
     with tabs[2]:
@@ -634,9 +982,10 @@ def main() -> None:
     with tabs[3]:
         _unusual_tab(data, month, currency)
     with tabs[4]:
-        _transactions_tab(data, currency)
+        _transactions_tab(data, currency, database, account_id)
     with tabs[5]:
         _insight_tab(database, month, currency, account_id)
 
 
-main()
+if __name__ == "__main__":
+    main()
