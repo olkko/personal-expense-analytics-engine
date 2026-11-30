@@ -16,7 +16,12 @@ default:
     @just --list
 
 install:
-    {{python}} -X pycache_prefix=.artifact/pycache -m pip install -e ".[dev,web]"
+    uv sync --extra dev --extra web
+
+# Update the lockfile based on pyproject.toml
+lock:
+    uv lock
+
 
 test:
     {{python}} -X pycache_prefix=.artifact/pycache -m pytest
